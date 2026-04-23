@@ -1,0 +1,296 @@
+metadata:
+  name: video-image-from-prompt
+  version: "1.1.0"
+  description: "Generate a still image from a text prompt. Supports native OpenAI Images (gpt-image-1 / dall-e-3) and OpenRouter multimodal chat (Gemini Flash Image, Flux, etc.). Designed as the generative source for video-slideshow pipelines."
+  author: Agentino
+  tags:
+    - image
+    - generative
+    - ai
+    - openai
+    - openrouter
+    - marketplace
+  license: MIT
+  homepage: https://github.com/agentino/agentino
+
+spec:
+  input:
+    - name: prompt
+      type: string
+      description: "Text prompt describing the image. Be concrete about subject, style, framing, lighting."
+      required: true
+    - name: output_path
+      type: string
+      description: "Destination PNG. Parent dir is created if missing. Defaults to <tmpdir>/image.png."
+      required: false
+      default: ""
+    - name: provider
+      type: string
+      description: "Image provider: 'auto' (try OpenAI then OpenRouter), 'openai' (Images API), 'openrouter' (multimodal chat)."
+      required: false
+      default: "auto"
+    - name: model
+      type: string
+      description: "Model name. OpenAI: 'gpt-image-1' | 'dall-e-3'. OpenRouter: any image-capable chat model, e.g. 'google/gemini-2.5-flash-image-preview', 'black-forest-labs/flux-1.1-pro'."
+      required: false
+      default: ""
+    - name: size
+      type: string
+      description: "Output dimensions. OpenAI gpt-image-1: 'auto', '1024x1024', '1024x1536', '1536x1024'. OpenAI dall-e-3: '1024x1024', '1024x1792', '1792x1024'. OpenRouter: size hint only (the model decides the final size)."
+      required: false
+      default: "1024x1024"
+    - name: quality
+      type: string
+      description: "OpenAI gpt-image-1: 'low' | 'medium' | 'high' | 'auto'. OpenAI dall-e-3: 'standard' | 'hd'. Ignored by OpenRouter."
+      required: false
+      default: "high"
+    - name: api_key
+      type: string
+      description: "API key. If blank, reads from OPENAI_API_KEY (for provider 'openai') or OPENROUTER_API_KEY (for 'openrouter')."
+      required: false
+      default: ""
+    - name: base_url
+      type: string
+      description: "Override the provider's API base URL (OpenAI-compatible proxies, self-hosted gateways, …). Defaults: OpenAI https://api.openai.com/v1, OpenRouter https://openrouter.ai/api/v1."
+      required: false
+      default: ""
+
+  output:
+    type: object
+    description: "Generation summary: output_path, provider, model, size, quality, prompt_tokens_est, bytes."
+
+  security:
+    sandbox_level: none
+    network_access: true
+    file_access: read-write
+    allowed_env:
+      - OPENAI_API_KEY
+      - OPENROUTER_API_KEY
+
+  timeout_s: 180.0
+
+  executor:
+    type: python
+    code: |
+      import os
+      import re
+      import tempfile
+      from base64 import b64decode as _decode_image_bytes
+      from pathlib import Path
+
+      import httpx
+
+      OPENAI_DEFAULT_BASE = "https://api.openai.com/v1"
+      OPENROUTER_DEFAULT_BASE = "https://openrouter.ai/api/v1"
+      OPENROUTER_DEFAULT_MODEL = "google/gemini-2.5-flash-image"
+      OPENAI_DEFAULT_MODEL = "gpt-image-1"
+
+      def _hydrate_env_from_agentino_file():
+          # Matches agentino's own convention (see agentino.cli.commands.skill._load_saved_keys).
+          # Keys live in ~/.agentino/env as KEY=value lines; we copy anything not already exported.
+          env_file = Path.home() / ".agentino" / "env"
+          if not env_file.exists():
+              return
+          try:
+              for line in env_file.read_text().splitlines():
+                  line = line.strip()
+                  if not line or line.startswith("#") or "=" not in line:
+                      continue
+                  k, _, v = line.partition("=")
+                  k, v = k.strip(), v.strip().strip("'\"")
+                  if k and v and k not in os.environ:
+                      os.environ[k] = v
+          except OSError:
+              pass
+
+      _hydrate_env_from_agentino_file()
+
+      def _resolve_provider(requested, api_key):
+          if requested in ("openai", "openrouter"):
+              return requested
+          if requested != "auto":
+              raise ValueError(f"provider must be 'auto' | 'openai' | 'openrouter' (got '{requested}').")
+          if api_key:
+              # A provided key trumps env; we can't guess its origin from shape alone.
+              # Default to openai when caller explicitly supplied api_key under 'auto'.
+              return "openai"
+          if os.environ.get("OPENAI_API_KEY"):
+              return "openai"
+          if os.environ.get("OPENROUTER_API_KEY"):
+              return "openrouter"
+          raise RuntimeError(
+              "No API key found. Set OPENAI_API_KEY or OPENROUTER_API_KEY, "
+              "or pass api_key=... explicitly with provider='openai'|'openrouter'."
+          )
+
+      def _gen_openai(prompt, model, size, quality, api_key, base_url, output_path):
+          if not api_key:
+              api_key = os.environ.get("OPENAI_API_KEY", "")
+          if not api_key:
+              raise RuntimeError("OPENAI_API_KEY not set and api_key not provided.")
+          if not model:
+              model = OPENAI_DEFAULT_MODEL
+          if model not in ("gpt-image-1", "dall-e-3"):
+              raise ValueError("OpenAI model must be 'gpt-image-1' or 'dall-e-3'.")
+          if size != "auto" and not re.fullmatch(r"\d+x\d+", size):
+              raise ValueError("size must be 'auto' or 'WxH'.")
+
+          base = (base_url or OPENAI_DEFAULT_BASE).rstrip("/")
+          payload = {"model": model, "prompt": prompt, "n": 1, "size": size}
+          if model == "gpt-image-1":
+              payload["quality"] = quality
+              payload["output_format"] = "png"
+          else:
+              payload["quality"] = "hd" if quality in ("high", "hd") else "standard"
+              payload["response_format"] = "b64_json"
+
+          headers = {"Authorization": f"Bearer {api_key}", "Content-Type": "application/json"}
+          with httpx.Client(timeout=150.0) as client:
+              resp = client.post(f"{base}/images/generations", headers=headers, json=payload)
+          if resp.status_code >= 400:
+              raise RuntimeError(f"OpenAI Images API returned {resp.status_code}: {resp.text[:500]}")
+          body = resp.json()
+          data_list = body.get("data") or []
+          if not data_list:
+              raise RuntimeError(f"OpenAI response missing 'data': {body}")
+          first = data_list[0]
+          if first.get("b64_json"):
+              raw = _decode_image_bytes(first["b64_json"])
+          elif first.get("url"):
+              with httpx.Client(timeout=60.0) as client:
+                  dl = client.get(first["url"])
+              if dl.status_code != 200:
+                  raise RuntimeError(f"Could not download image from {first['url']}: HTTP {dl.status_code}")
+              raw = dl.content
+          else:
+              raise RuntimeError("OpenAI response has neither b64_json nor url.")
+          output_path.write_bytes(raw)
+          return {"provider": "openai", "model": model, "bytes": len(raw)}
+
+      def _extract_openrouter_image(body):
+          """Pull image bytes out of an OpenRouter chat-completions response.
+
+          Supported shapes:
+            - message.images[0].image_url.url  (Gemini Flash Image, most Google models)
+            - message.content is a data URL 'data:image/...;base64,...'
+            - message.content contains a markdown image link [](data:image/...)
+          """
+          choices = body.get("choices") or []
+          if not choices:
+              raise RuntimeError(f"OpenRouter response has no choices: {body}")
+          msg = choices[0].get("message") or {}
+
+          images = msg.get("images") or []
+          for img in images:
+              url = (img.get("image_url") or {}).get("url") if isinstance(img, dict) else None
+              if url:
+                  return _decode_data_url_or_download(url)
+
+          content = msg.get("content")
+          # content can be a plain string or a list of content parts
+          if isinstance(content, list):
+              for part in content:
+                  if isinstance(part, dict):
+                      if part.get("type") == "image_url":
+                          u = (part.get("image_url") or {}).get("url")
+                          if u:
+                              return _decode_data_url_or_download(u)
+                      if part.get("type") == "output_image" and part.get("data"):
+                          return _decode_image_bytes(part["data"])
+          elif isinstance(content, str):
+              m = re.search(r"(data:image/[a-zA-Z0-9+.-]+;base64,[A-Za-z0-9+/=]+)", content)
+              if m:
+                  return _decode_data_url_or_download(m.group(1))
+              m = re.search(r"https?://\S+?\.(?:png|jpg|jpeg|webp)", content)
+              if m:
+                  return _decode_data_url_or_download(m.group(0))
+
+          raise RuntimeError(
+              f"OpenRouter response did not contain a recognisable image. "
+              f"Top-level keys: {list(body.keys())}. Message keys: {list(msg.keys())}. "
+              f"Content preview: {str(content)[:200]!r}"
+          )
+
+      def _decode_data_url_or_download(url):
+          if url.startswith("data:"):
+              # data:image/png;base64,XXXX
+              _, _, b64 = url.partition(",")
+              if not b64:
+                  raise RuntimeError(f"Malformed data URL: {url[:80]}…")
+              return _decode_image_bytes(b64)
+          with httpx.Client(timeout=60.0) as client:
+              dl = client.get(url)
+          if dl.status_code != 200:
+              raise RuntimeError(f"Could not download image from {url}: HTTP {dl.status_code}")
+          return dl.content
+
+      def _gen_openrouter(prompt, model, api_key, base_url, output_path):
+          if not api_key:
+              api_key = os.environ.get("OPENROUTER_API_KEY", "")
+          if not api_key:
+              raise RuntimeError("OPENROUTER_API_KEY not set and api_key not provided.")
+          if not model:
+              model = OPENROUTER_DEFAULT_MODEL
+
+          base = (base_url or OPENROUTER_DEFAULT_BASE).rstrip("/")
+          payload = {
+              "model": model,
+              "messages": [{"role": "user", "content": prompt}],
+              "modalities": ["image", "text"],
+          }
+          headers = {
+              "Authorization": f"Bearer {api_key}",
+              "Content-Type": "application/json",
+              "HTTP-Referer": "https://github.com/agentino/agentino",
+              "X-Title": "Agentino video-image-from-prompt",
+          }
+          with httpx.Client(timeout=150.0) as client:
+              resp = client.post(f"{base}/chat/completions", headers=headers, json=payload)
+          if resp.status_code >= 400:
+              raise RuntimeError(f"OpenRouter API returned {resp.status_code}: {resp.text[:500]}")
+          body = resp.json()
+          raw = _extract_openrouter_image(body)
+          output_path.write_bytes(raw)
+          return {"provider": "openrouter", "model": model, "bytes": len(raw)}
+
+      # --- Main flow ---
+
+      prompt = (input.get("prompt") or "").strip()
+      if not prompt:
+          raise ValueError("'prompt' must be a non-empty string.")
+      if len(prompt) > 4000:
+          raise ValueError(f"'prompt' exceeds 4000 chars ({len(prompt)}).")
+
+      model = (input.get("model") or "").strip()
+      size = (input.get("size") or "1024x1024").strip().lower()
+      quality = (input.get("quality") or "high").strip().lower()
+      api_key = (input.get("api_key") or "").strip()
+      base_url = (input.get("base_url") or "").strip()
+      provider = _resolve_provider((input.get("provider") or "auto").strip(), api_key)
+
+      requested_out = (input.get("output_path") or "").strip()
+      if requested_out:
+          output_path = Path(requested_out).expanduser().resolve()
+          output_path.parent.mkdir(parents=True, exist_ok=True)
+      else:
+          tmp = Path(tempfile.mkdtemp(prefix="video-image-"))
+          output_path = tmp / "image.png"
+      if output_path.suffix.lower() != ".png":
+          output_path = output_path.with_suffix(".png")
+
+      if provider == "openai":
+          meta = _gen_openai(prompt, model, size, quality, api_key, base_url, output_path)
+      else:
+          meta = _gen_openrouter(prompt, model, api_key, base_url, output_path)
+
+      prompt_tokens_est = max(1, len(prompt) // 4)
+
+      result = {
+          "output_path": str(output_path),
+          "provider": meta["provider"],
+          "model": meta["model"],
+          "size": size,
+          "quality": quality if meta["provider"] == "openai" else "n/a",
+          "prompt_tokens_est": prompt_tokens_est,
+          "bytes": meta["bytes"],
+      }
