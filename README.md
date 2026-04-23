@@ -2,7 +2,7 @@
 
 > **Generate a still image from a text prompt. OpenAI Images (`gpt-image-1` / `dall-e-3`) or OpenRouter multimodal chat (`google/gemini-2.5-flash-image`, Flux, etc.). Designed as the generative source for video-slideshow pipelines.**
 
-An Agentino skill that turns a text prompt into a single PNG on disk. Built as the "frame factory" for generative video pipelines — chain multiple calls to produce the image set for [`video-slideshow`](https://github.com/dagoSte/agentino-skill-video-slideshow), or use directly for one-off renders.
+An Agentino skill that turns a text prompt into a single PNG on disk. Built as the "frame factory" for generative video pipelines — chain multiple calls to produce the image set for [`video-slideshow`](https://github.com/agentino-os/agentino-skill-video-slideshow), or use directly for one-off renders.
 
 Two providers supported out of the box:
 
@@ -16,7 +16,7 @@ Two providers supported out of the box:
 Requires [Agentino](https://github.com/dagoSte/agentino) ≥ `1.2.0-rc.1` and at least one API key (OpenAI or OpenRouter).
 
 ```bash
-agentino marketplace install dagoSte/agentino-skill-video-image-from-prompt
+agentino marketplace install agentino-os/agentino-skill-video-image-from-prompt
 agentino skill show video-image-from-prompt
 
 # Option A — native OpenAI
@@ -74,6 +74,14 @@ agentino skill exec video-image-from-prompt \
   "bytes": 770265
 }
 ```
+
+## Use with agentino run
+
+```bash
+agentino run "generate an image of 'a minimal desk scene with a laptop in morning light' and save to /tmp/scene.png"
+```
+
+The LLM planner picks this skill on any "generate an image", "render a picture", "create an illustration" phrasing. It extracts the prompt and the output path from your prose; keys (`OPENAI_API_KEY` / `OPENROUTER_API_KEY`) are auto-hydrated from `~/.agentino/env`.
 
 ## Inputs
 
